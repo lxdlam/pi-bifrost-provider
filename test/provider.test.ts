@@ -688,7 +688,7 @@ test("readOverrides yields an empty map when stripping comments cannot rescue th
 	assert.deepEqual(await readOverrides(dir), new Map());
 });
 
-test("reports models left on defaults but skips ids with overrides", async () => {
+test("reports models left on defaults but skips ids with a pinned contextWindow", async () => {
 	const notices: Array<{ message: string; type?: string }> = [];
 	const notify = (message: string, type?: "info" | "warning" | "error") => notices.push({ message, type });
 	const options = { fetch: discoveryFetch([{ id: "CommandCode/claude-opus-5-5" }]), metadata: null, notify };
@@ -700,6 +700,21 @@ test("reports models left on defaults but skips ids with overrides", async () =>
 	await fetchBifrostModels({ url: DISCOVERY_URL }, options);
 	assert.equal(notices.length, 1);
 	assert.match(notices[0]?.message ?? "", /CommandCode\/claude-opus-5-5/u);
+});
+
+test("a maxTokens-only pin keeps the context-window notice", async () => {
+	const notices: string[] = [];
+	await fetchBifrostModels(
+		{ url: DISCOVERY_URL },
+		{
+			fetch: discoveryFetch([{ id: "pinned/max-only" }]),
+			metadata: null,
+			notify: (message) => notices.push(message),
+			overrides: new Map([["pinned/max-only", { maxTokens: 4096 }]]),
+		},
+	);
+	assert.equal(notices.length, 1);
+	assert.match(notices[0] ?? "", /pinned\/max-only/u);
 });
 
 test("pickAgentDir honors PI_CODING_AGENT_DIR and falls back to ~/.pi/agent", async () => {

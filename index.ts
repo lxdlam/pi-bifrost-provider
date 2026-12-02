@@ -506,8 +506,9 @@ export async function pickAgentDir(): Promise<string> {
 /**
  * Announce models left on {@link DEFAULT_CONTEXT_WINDOW} because neither
  * Bifrost nor the fallback catalog knew their limits. Announced once per id
- * per process so refresh loops stay quiet. Ids pinned via models.json
- * modelOverrides are excluded — the notice's own advice was followed there.
+ * per process so refresh loops stay quiet. Ids whose contextWindow is pinned
+ * via models.json modelOverrides are excluded — the notice's own advice was
+ * followed there. A maxTokens-only pin still runs on the default window.
  */
 const announcedMissingContext = new Set<string>();
 function announceMissingContext(
@@ -516,7 +517,9 @@ function announceMissingContext(
 	notify: DiscoveryNotifier | undefined,
 ): void {
 	if (!notify) return;
-	const unannounced = ids.filter((id) => !announcedMissingContext.has(id) && !overrides?.has(id));
+	const unannounced = ids.filter(
+		(id) => !announcedMissingContext.has(id) && overrides?.get(id)?.contextWindow === undefined,
+	);
 	if (unannounced.length === 0) return;
 	for (const id of unannounced) announcedMissingContext.add(id);
 	const preview = `${unannounced.slice(0, 5).join(", ")}${unannounced.length > 5 ? ", ..." : ""}`;
@@ -758,7 +761,7 @@ export interface CreateBifrostProviderOptions {
 	fetch?: Fetch;
 	/** Where discovery notices go; see {@link DiscoveryNotifier}. */
 	notify?: DiscoveryNotifier;
-	/** models.json modelOverrides; suppresses limit notices for pinned ids. */
+	/** models.json modelOverrides; suppresses the context-window notice for ids with a pinned contextWindow. */
 	overrides?: ReadonlyMap<string, ModelOverride>;
 }
 
