@@ -798,12 +798,13 @@ test("a maxTokens-only pin keeps the context-window notice", async () => {
 test("pickAgentDir honors PI_CODING_AGENT_DIR and falls back to ~/.pi/agent", async () => {
 	const dir = await tempAgentDir();
 	const saved = process.env.PI_CODING_AGENT_DIR;
-	process.env.PI_CODING_AGENT_DIR = dir;
 	try {
+		process.env.PI_CODING_AGENT_DIR = dir;
 		assert.equal(await pickAgentDir(), dir);
+		delete process.env.PI_CODING_AGENT_DIR;
+		assert.equal(await pickAgentDir(), join(homedir(), ".pi", "agent"));
 	} finally {
 		if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = saved;
 	}
-	assert.equal(await pickAgentDir(), join(homedir(), ".pi", "agent"));
 });
