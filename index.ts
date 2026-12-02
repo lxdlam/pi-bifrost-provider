@@ -459,20 +459,104 @@ function stripJsonComments(input: string): string {
 		.replace(/"(?:\\.|[^"\\])*"|,(\s*[}\]])/g, (match, tail?: string) => tail ?? match);
 }
 
+type Check = (value: unknown) => boolean;
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+	typeof value === "object" && value !== null && !Array.isArray(value);
+const isString: Check = (value) => typeof value === "string";
+const isNonEmptyString: Check = (value) => typeof value === "string" && value.length > 0;
+const isNumber: Check = (value) => typeof value === "number";
+const isBoolean: Check = (value) => typeof value === "boolean";
+const oneOf =
+	(...allowed: unknown[]): Check =>
+	(value) =>
+		allowed.includes(value);
+const arrayOf =
+	(check: Check): Check =>
+	(value) =>
+		Array.isArray(value) && value.every(check);
+const recordOf =
+	(check: Check): Check =>
+	(value) =>
+		isRecord(value) && Object.values(value).every(check);
+/** An object whose present keys pass their checks (null counts as present); unknown keys are allowed. */
+const shape =
+	(spec: Record<string, Check>, required: readonly string[] = []): Check =>
+	(value) =>
+		isRecord(value) &&
+		required.every((key) => Object.hasOwn(value, key)) &&
+		Object.entries(spec).every(([key, check]) => !Object.hasOwn(value, key) || check(value[key]));
+
+const COST_RATES = ["input", "output", "cacheRead", "cacheWrite"];
+const costRates = Object.fromEntries(COST_RATES.map((key) => [key, isNumber]));
+/** The only key all three of pi's compat variants share; a bad value there fails the whole union. */
+const compat = shape({ supportsLongCacheRetention: isBoolean });
+const costTiers = arrayOf(shape({ inputTokensAbove: isNumber, ...costRates }, ["inputTokensAbove", ...COST_RATES]));
+const modelFields: Record<string, Check> = {
+	name: isNonEmptyString,
+	reasoning: isBoolean,
+	thinkingLevelMap: shape(
+		Object.fromEntries(
+			["off", "minimal", "low", "medium", "high", "xhigh", "max"].map((level) => [
+				level,
+				(value: unknown) => value === null || isString(value),
+			]),
+		),
+	),
+	input: arrayOf(oneOf("text", "image")),
+	contextWindow: isNumber,
+	maxTokens: isNumber,
+	samplingParams: isRecord,
+	headers: recordOf(isString),
+	compat,
+};
+const modelDefinition = shape(
+	{
+		...modelFields,
+		id: isNonEmptyString,
+		api: isNonEmptyString,
+		baseUrl: isNonEmptyString,
+		cost: shape({ ...costRates, tiers: costTiers }, COST_RATES),
+	},
+	["id"],
+);
+const modelOverride = shape({ ...modelFields, cost: shape({ ...costRates, tiers: costTiers }) });
+const providerConfig = shape({
+	name: isNonEmptyString,
+	baseUrl: isNonEmptyString,
+	apiKey: isNonEmptyString,
+	api: isNonEmptyString,
+	oauth: oneOf("radius"),
+	headers: recordOf(isString),
+	compat,
+	authHeader: isBoolean,
+	models: arrayOf(modelDefinition),
+	modelOverrides: recordOf(modelOverride),
+});
+/**
+ * Mirrors pi's models.json schema (pi-coding-agent 0.84.1, core/model-config.js),
+ * which rejects the whole file — every provider's overrides — on any error.
+ * Must stay at least as strict as pi, or a rejected file silences notices.
+ * `compat` (a union of three all-optional objects) is checked only on the key
+ * they share; the literal sets (`oauth`, `input`) must track pi, or valid files
+ * lose their pins.
+ */
+const isValidModelsConfig = shape({ providers: recordOf(providerConfig) }, ["providers"]);
+
 /**
  * Read providers.bifrost.modelOverrides — the exact, typed key pi core
  * applies as its topmost user-config layer — from an agent dir's models.json.
- * Never rejects: a missing, unreadable, or unparseable file yields an empty
- * map and leaves the notices unchanged.
+ * Never rejects: a missing, unreadable, or unparseable file, or one pi would
+ * reject as invalid, yields an empty map and leaves the notices unchanged.
  */
 export async function readOverrides(directory: string): Promise<Map<string, ModelOverride>> {
 	const overrides = new Map<string, ModelOverride>();
 	try {
-		const document = JSON.parse(stripJsonComments(await readFile(join(directory, "models.json"), "utf8"))) as {
-			providers?: { bifrost?: { modelOverrides?: Record<string, ModelOverride> } };
+		const document: unknown = JSON.parse(stripJsonComments(await readFile(join(directory, "models.json"), "utf8")));
+		if (!isValidModelsConfig(document)) return overrides;
+		const { providers } = document as {
+			providers: Record<string, { modelOverrides?: Record<string, ModelOverride> }>;
 		};
-		for (const [id, value] of Object.entries(document.providers?.bifrost?.modelOverrides ?? {})) {
-			if (typeof value !== "object" || value === null) continue;
+		for (const [id, value] of Object.entries(providers.bifrost?.modelOverrides ?? {})) {
 			const contextWindow = positiveInteger(value.contextWindow);
 			const maxTokens = positiveInteger(value.maxTokens);
 			if (contextWindow === undefined && maxTokens === undefined) continue;

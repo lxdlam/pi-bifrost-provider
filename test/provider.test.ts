@@ -635,19 +635,97 @@ test("readOverrides reads only the exact bifrost key and honors one-sided pins",
 	assert.equal(overrides.size, 1);
 });
 
-test("readOverrides drops non-positive limits and garbage entries, empty map on broken JSON", async () => {
+test("readOverrides drops non-positive limits per entry, empty map on broken JSON", async () => {
 	const dir = await tempAgentDir();
 	await writeFile(
 		join(dir, "models.json"),
 		JSON.stringify({
-			providers: { bifrost: { modelOverrides: { "a/b": { contextWindow: 0, maxTokens: -1 }, "c/d": "banana" } } },
+			providers: {
+				bifrost: { modelOverrides: { "a/b": { contextWindow: 0, maxTokens: -1 }, "c/d": { contextWindow: 1000 } } },
+			},
 		}),
 	);
-	const filtered = await readOverrides(dir);
-	assert.equal(filtered.size, 0);
+	assert.deepEqual(await readOverrides(dir), new Map([["c/d", { contextWindow: 1000 }]]));
 
 	await writeFile(join(dir, "models.json"), "{ not json at all");
 	assert.deepEqual(await readOverrides(dir), new Map());
+});
+
+const pinned = { bifrost: { modelOverrides: { "some/Id": { contextWindow: 131072 } } } };
+
+/** models.json documents pi 0.84.1 rejects as a whole, dropping the bifrost pins with them. */
+const rejectedModelsJson: Record<string, unknown> = {
+	"empty apiKey on another provider": { providers: { ...pinned, other: { apiKey: "" } } },
+	"null apiKey": { providers: { ...pinned, other: { apiKey: null } } },
+	"providers as an array": { providers: [pinned.bifrost] },
+	"missing providers": { modelOverrides: pinned.bifrost.modelOverrides },
+	"string contextWindow": { providers: { bifrost: { modelOverrides: { "some/Id": { contextWindow: "131072" } } } } },
+	"non-object override entry": {
+		providers: { bifrost: { modelOverrides: { ...pinned.bifrost.modelOverrides, "c/d": "x" } } },
+	},
+	"model without id": { providers: { ...pinned, other: { models: [{ name: "Nameless" }] } } },
+	"model cost missing a rate": {
+		providers: { ...pinned, other: { models: [{ id: "m", cost: { input: 1, output: 1, cacheRead: 1 } }] } },
+	},
+	"compat key shared by every variant with a bad type": {
+		providers: { ...pinned, other: { compat: { supportsLongCacheRetention: "yes" } } },
+	},
+	"non-string thinking level": {
+		providers: { bifrost: { modelOverrides: { "some/Id": { contextWindow: 131072, thinkingLevelMap: { high: 1 } } } } },
+	},
+};
+
+test("readOverrides ignores a models.json pi would reject", async () => {
+	const dir = await tempAgentDir();
+	for (const [name, document] of Object.entries(rejectedModelsJson)) {
+		await writeFile(join(dir, "models.json"), JSON.stringify(document));
+		assert.deepEqual(await readOverrides(dir), new Map(), name);
+	}
+});
+
+/** A models.json pi 0.84.1 accepts, exercising every validated field. */
+const busyModelsJson = {
+	extra: "top-level keys are allowed",
+	providers: {
+		other: {
+			name: "Other",
+			baseUrl: "http://other/v1",
+			apiKey: "OTHER_KEY",
+			api: "openai-completions",
+			oauth: "radius",
+			headers: { "x-a": "b" },
+			compat: { supportsStore: false },
+			authHeader: true,
+			unknownProviderKey: 1,
+			models: [
+				{
+					id: "m",
+					cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, tiers: [] },
+					input: ["text", "image"],
+					thinkingLevelMap: { off: null, high: "high" },
+					samplingParams: { temperature: 0.2 },
+				},
+			],
+		},
+		bifrost: {
+			modelOverrides: {
+				"some/Id": {
+					contextWindow: 131072,
+					maxTokens: 32768,
+					name: "Some",
+					reasoning: true,
+					cost: { input: 1, tiers: [{ inputTokensAbove: 200000, input: 2, output: 4, cacheRead: 0, cacheWrite: 0 }] },
+					headers: { "x-b": "c" },
+				},
+			},
+		},
+	},
+};
+
+test("readOverrides keeps bifrost pins from a valid models.json with other providers and extra keys", async () => {
+	const dir = await tempAgentDir();
+	await writeFile(join(dir, "models.json"), JSON.stringify(busyModelsJson));
+	assert.deepEqual(await readOverrides(dir), new Map([["some/Id", { contextWindow: 131072, maxTokens: 32768 }]]));
 });
 
 test("readOverrides tolerates a missing models.json", async () => {
