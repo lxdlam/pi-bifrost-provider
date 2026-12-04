@@ -227,13 +227,15 @@ The first fixture run requires network access for `npx`; subsequent runs can reu
 
 This repository welcomes both AI-assisted and agent-generated contributions. All code changes will receive final review from at least one human.
 
-For any commit, pull request, or issue involving AI, disclose:
+For any pull request or issue involving AI, disclose:
 
 - Whether the work was AI-assisted or agent-generated.
 - The model used.
 - The agent harness or other AI tooling used, if applicable.
 
-You are encouraged to also including the initial prompt or full conversation history, but this is optional.
+Disclose this at least once, where it is easy to find: the pull request description, the issue body, or a commit message. It does not need to be repeated in every commit.
+
+You are encouraged to also include the initial prompt or full conversation history, but this is optional.
 
 ## LICENSE
 

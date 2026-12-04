@@ -17,15 +17,15 @@ npm run fixture          # keep the integration fixture running for manual testi
 
 Always run `npm run check` and `npm test` before committing. Run `test:integration` when you touched anything on the request path (URL building, headers, streaming) — mock mode alone can miss real-gateway behavior. Both modes run the same `*.test.ts` files; backend-aware tests switch on `BIFROST_TEST_MODE`.
 
-## Required: AI disclosure on commits, PRs, and issues
+## Required: AI disclosure for AI-involved contributions
 
-This repo's contribution policy (README § "AI policy and usage disclosure") requires every AI-involved commit, pull request, and issue to disclose:
+This repo's contribution policy (README § "AI policy and usage disclosure") requires every AI-involved contribution — a pull request or an issue — to disclose:
 
 1. **Nature of involvement** — AI-assisted (human-driven with AI help) or agent-generated (agent did the work).
 2. **The model used** — e.g. `claude-fable-5`.
 3. **The agent harness / tooling** — e.g. Claude Code, Cursor, Copilot Workspace.
 
-Put the disclosure in the PR description (and issue body); for commits, a trailer line is enough. Example PR footer:
+Disclose it at least once, somewhere a reviewer finds it easily: the PR description, the issue body, or a commit message (a trailer line is enough). It does not have to be repeated everywhere: a PR whose description carries the disclosure needs no per-commit trailers, so don't report a commit without one as a policy violation. The PR description is the usual place; example footer:
 
 ```markdown
 ## AI disclosure
