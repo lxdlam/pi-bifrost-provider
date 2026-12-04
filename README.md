@@ -233,7 +233,7 @@ For any pull request or issue involving AI, disclose:
 - The model used.
 - The agent harness or other AI tooling used, if applicable.
 
-Disclose this at least once, where it is easy to find: the pull request description, the issue body, or a commit message. It does not need to be repeated in every commit.
+Disclose it once where it is easy to find, such as the PR description, issue body, or a commit message.
 
 You are encouraged to also include the initial prompt or full conversation history, but this is optional.
 
