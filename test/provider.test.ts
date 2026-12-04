@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { createModels, type SimpleStreamOptions, type StreamOptions } from "@earendil-works/pi-ai/compat";
@@ -18,6 +18,8 @@ import {
 	metadataFor,
 	normalizeBifrostUrl,
 	normalizeModelKey,
+	pickAgentDir,
+	readOverrides,
 	SESSION_AFFINITY_HEADER,
 	toProviderModel,
 	withBifrostSessionHeader,
@@ -467,6 +469,10 @@ function discoveryFetch(entries: unknown[]): typeof fetch {
 	return async () => Response.json({ data: entries });
 }
 
+async function tempAgentDir(): Promise<string> {
+	return mkdtemp(join(tmpdir(), "bifrost-agent-"));
+}
+
 const offlineFetch: typeof fetch = async () => {
 	throw new Error("offline");
 };
@@ -591,4 +597,214 @@ test("reports models left on the default limits through the notice sink", async 
 
 	// A provider used without a sink (SDK, headless) stays silent.
 	assert.doesNotThrow(() => fetchBifrostModels({ url: DISCOVERY_URL }, { ...options, notify: undefined }));
+});
+
+test("readOverrides parses providers.bifrost.modelOverrides into a map", async () => {
+	const dir = await tempAgentDir();
+	await writeFile(
+		join(dir, "models.json"),
+		JSON.stringify({
+			providers: {
+				bifrost: {
+					modelOverrides: {
+						"vllm/Mistral-Large-4-1T-A52B-NVFP4": { contextWindow: 131072, maxTokens: 32768 },
+					},
+				},
+			},
+		}),
+	);
+	const overrides = await readOverrides(dir);
+	assert.deepEqual(overrides.get("vllm/Mistral-Large-4-1T-A52B-NVFP4"), { contextWindow: 131072, maxTokens: 32768 });
+	assert.equal(overrides.size, 1);
+});
+
+test("readOverrides reads only the exact bifrost key and honors one-sided pins", async () => {
+	const dir = await tempAgentDir();
+	await writeFile(
+		join(dir, "models.json"),
+		JSON.stringify({
+			providers: {
+				"my-bifrost-proxy": { modelOverrides: { "kept/out": { contextWindow: 1000 } } },
+				bifrost: { modelOverrides: { "kept/in": { maxTokens: 1000 } } },
+			},
+		}),
+	);
+	const overrides = await readOverrides(dir);
+	assert.deepEqual(overrides.get("kept/in"), { maxTokens: 1000 });
+	assert.equal(overrides.get("kept/out"), undefined);
+	assert.equal(overrides.size, 1);
+});
+
+test("readOverrides drops non-positive limits per entry, empty map on broken JSON", async () => {
+	const dir = await tempAgentDir();
+	await writeFile(
+		join(dir, "models.json"),
+		JSON.stringify({
+			providers: {
+				bifrost: { modelOverrides: { "a/b": { contextWindow: 0, maxTokens: -1 }, "c/d": { contextWindow: 1000 } } },
+			},
+		}),
+	);
+	assert.deepEqual(await readOverrides(dir), new Map([["c/d", { contextWindow: 1000 }]]));
+
+	await writeFile(join(dir, "models.json"), "{ not json at all");
+	assert.deepEqual(await readOverrides(dir), new Map());
+});
+
+const pinned = { bifrost: { modelOverrides: { "some/Id": { contextWindow: 131072 } } } };
+
+/** models.json documents pi 0.84.1 rejects as a whole, dropping the bifrost pins with them. */
+const rejectedModelsJson: Record<string, unknown> = {
+	"empty apiKey on another provider": { providers: { ...pinned, other: { apiKey: "" } } },
+	"null apiKey": { providers: { ...pinned, other: { apiKey: null } } },
+	"providers as an array": { providers: [pinned.bifrost] },
+	"missing providers": { modelOverrides: pinned.bifrost.modelOverrides },
+	"string contextWindow": { providers: { bifrost: { modelOverrides: { "some/Id": { contextWindow: "131072" } } } } },
+	"non-object override entry": {
+		providers: { bifrost: { modelOverrides: { ...pinned.bifrost.modelOverrides, "c/d": "x" } } },
+	},
+	"model without id": { providers: { ...pinned, other: { models: [{ name: "Nameless" }] } } },
+	"model cost missing a rate": {
+		providers: { ...pinned, other: { models: [{ id: "m", cost: { input: 1, output: 1, cacheRead: 1 } }] } },
+	},
+	"compat key shared by every variant with a bad type": {
+		providers: { ...pinned, other: { compat: { supportsLongCacheRetention: "yes" } } },
+	},
+	"non-string thinking level": {
+		providers: { bifrost: { modelOverrides: { "some/Id": { contextWindow: 131072, thinkingLevelMap: { high: 1 } } } } },
+	},
+};
+
+test("readOverrides ignores a models.json pi would reject", async () => {
+	const dir = await tempAgentDir();
+	for (const [name, document] of Object.entries(rejectedModelsJson)) {
+		await writeFile(join(dir, "models.json"), JSON.stringify(document));
+		assert.deepEqual(await readOverrides(dir), new Map(), name);
+	}
+});
+
+/** A models.json pi 0.84.1 accepts, exercising every validated field. */
+const busyModelsJson = {
+	extra: "top-level keys are allowed",
+	providers: {
+		other: {
+			name: "Other",
+			baseUrl: "http://other/v1",
+			apiKey: "OTHER_KEY",
+			api: "openai-completions",
+			oauth: "radius",
+			headers: { "x-a": "b" },
+			compat: { supportsStore: false },
+			authHeader: true,
+			unknownProviderKey: 1,
+			models: [
+				{
+					id: "m",
+					cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, tiers: [] },
+					input: ["text", "image"],
+					thinkingLevelMap: { off: null, high: "high" },
+					samplingParams: { temperature: 0.2 },
+				},
+			],
+		},
+		bifrost: {
+			modelOverrides: {
+				"some/Id": {
+					contextWindow: 131072,
+					maxTokens: 32768,
+					name: "Some",
+					reasoning: true,
+					cost: { input: 1, tiers: [{ inputTokensAbove: 200000, input: 2, output: 4, cacheRead: 0, cacheWrite: 0 }] },
+					headers: { "x-b": "c" },
+				},
+			},
+		},
+	},
+};
+
+test("readOverrides keeps bifrost pins from a valid models.json with other providers and extra keys", async () => {
+	const dir = await tempAgentDir();
+	await writeFile(join(dir, "models.json"), JSON.stringify(busyModelsJson));
+	assert.deepEqual(await readOverrides(dir), new Map([["some/Id", { contextWindow: 131072, maxTokens: 32768 }]]));
+});
+
+test("readOverrides tolerates a missing models.json", async () => {
+	assert.deepEqual(await readOverrides(await tempAgentDir()), new Map());
+});
+
+test("readOverrides parses comment-bearing models.json the way pi does", async () => {
+	const dir = await tempAgentDir();
+	await writeFile(
+		join(dir, "models.json"),
+		`{
+	// pinned limits for the private vLLM catalog
+	"providers": {
+		"bifrost": {
+			"baseUrl": "http://host/v1", // url literal must survive the strip
+			"modelOverrides": {
+				"some/Id": { "contextWindow": 131072, "maxTokens": 32768, },
+			},
+		},
+	},
+}
+`,
+	);
+	const overrides = await readOverrides(dir);
+	assert.deepEqual(overrides.get("some/Id"), { contextWindow: 131072, maxTokens: 32768 });
+	assert.equal(overrides.size, 1);
+});
+
+test("readOverrides yields an empty map when stripping comments cannot rescue the JSON", async () => {
+	const dir = await tempAgentDir();
+	await writeFile(
+		join(dir, "models.json"),
+		`{
+	// unbalanced brace
+	"providers": { "bifrost": { "modelOverrides": { "some/Id": { "contextWindow": 1000, },
+`,
+	);
+	assert.deepEqual(await readOverrides(dir), new Map());
+});
+
+test("reports models left on defaults but skips ids with a pinned contextWindow", async () => {
+	const notices: Array<{ message: string; type?: string }> = [];
+	const notify = (message: string, type?: "info" | "warning" | "error") => notices.push({ message, type });
+	const options = { fetch: discoveryFetch([{ id: "CommandCode/claude-opus-5-5" }]), metadata: null, notify };
+	const overrides = new Map([["CommandCode/claude-opus-5-5", { contextWindow: 200_000, maxTokens: 100_000 }]]);
+
+	await fetchBifrostModels({ url: DISCOVERY_URL }, { ...options, overrides });
+	assert.equal(notices.length, 0);
+
+	await fetchBifrostModels({ url: DISCOVERY_URL }, options);
+	assert.equal(notices.length, 1);
+	assert.match(notices[0]?.message ?? "", /CommandCode\/claude-opus-5-5/u);
+});
+
+test("a maxTokens-only pin keeps the context-window notice", async () => {
+	const notices: string[] = [];
+	await fetchBifrostModels(
+		{ url: DISCOVERY_URL },
+		{
+			fetch: discoveryFetch([{ id: "pinned/max-only" }]),
+			metadata: null,
+			notify: (message) => notices.push(message),
+			overrides: new Map([["pinned/max-only", { maxTokens: 4096 }]]),
+		},
+	);
+	assert.equal(notices.length, 1);
+	assert.match(notices[0] ?? "", /pinned\/max-only/u);
+});
+
+test("pickAgentDir honors PI_CODING_AGENT_DIR and falls back to ~/.pi/agent", async () => {
+	const dir = await tempAgentDir();
+	const saved = process.env.PI_CODING_AGENT_DIR;
+	try {
+		process.env.PI_CODING_AGENT_DIR = dir;
+		assert.equal(await pickAgentDir(), dir);
+		delete process.env.PI_CODING_AGENT_DIR;
+		assert.equal(await pickAgentDir(), join(homedir(), ".pi", "agent"));
+	} finally {
+		if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = saved;
+	}
 });
