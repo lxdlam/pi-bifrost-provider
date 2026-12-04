@@ -16,7 +16,7 @@ Use `pi install -l npm:pi-bifrost-provider` instead to install it only for the c
 pi -e npm:pi-bifrost-provider
 ```
 
-The package is developed and tested against the latest pi release; older releases are not supported.
+The package mainly targets the latest pi release, which it is developed and tested against. Older pi releases are still supported, but are not tested in CI.
 
 The package runs with your user's permissions. Review its source before installing it, as you would any pi extension.
 
