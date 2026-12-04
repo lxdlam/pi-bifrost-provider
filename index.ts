@@ -459,131 +459,80 @@ function stripJsonComments(input: string): string {
 		.replace(/"(?:\\.|[^"\\])*"|,(\s*[}\]])/g, (match, tail?: string) => tail ?? match);
 }
 
-type Check = (value: unknown) => boolean;
 const isRecord = (value: unknown): value is Record<string, unknown> =>
 	typeof value === "object" && value !== null && !Array.isArray(value);
-const isString: Check = (value) => typeof value === "string";
-const isNonEmptyString: Check = (value) => typeof value === "string" && value.length > 0;
-const isNumber: Check = (value) => typeof value === "number";
-const isBoolean: Check = (value) => typeof value === "boolean";
-const oneOf =
-	(...allowed: unknown[]): Check =>
-	(value) =>
-		allowed.includes(value);
-const arrayOf =
-	(check: Check): Check =>
-	(value) =>
-		Array.isArray(value) && value.every(check);
-const recordOf =
-	(check: Check): Check =>
-	(value) =>
-		isRecord(value) && Object.values(value).every(check);
-/** An object whose present keys pass their checks (null counts as present); unknown keys are allowed. */
-const shape =
-	(spec: Record<string, Check>, required: readonly string[] = []): Check =>
-	(value) =>
-		isRecord(value) &&
-		required.every((key) => Object.hasOwn(value, key)) &&
-		Object.entries(spec).every(([key, check]) => !Object.hasOwn(value, key) || check(value[key]));
-
-const COST_RATES = ["input", "output", "cacheRead", "cacheWrite"];
-const costRates = Object.fromEntries(COST_RATES.map((key) => [key, isNumber]));
-/** The only key all three of pi's compat variants share; a bad value there fails the whole union. */
-const compat = shape({ supportsLongCacheRetention: isBoolean });
-const costTiers = arrayOf(shape({ inputTokensAbove: isNumber, ...costRates }, ["inputTokensAbove", ...COST_RATES]));
-const modelFields: Record<string, Check> = {
-	name: isNonEmptyString,
-	reasoning: isBoolean,
-	thinkingLevelMap: shape(
-		Object.fromEntries(
-			["off", "minimal", "low", "medium", "high", "xhigh", "max"].map((level) => [
-				level,
-				(value: unknown) => value === null || isString(value),
-			]),
-		),
-	),
-	input: arrayOf(oneOf("text", "image")),
-	contextWindow: isNumber,
-	maxTokens: isNumber,
-	samplingParams: isRecord,
-	headers: recordOf(isString),
-	compat,
-};
-const modelDefinition = shape(
-	{
-		...modelFields,
-		id: isNonEmptyString,
-		api: isNonEmptyString,
-		baseUrl: isNonEmptyString,
-		cost: shape({ ...costRates, tiers: costTiers }, COST_RATES),
-	},
-	["id"],
-);
-const modelOverride = shape({ ...modelFields, cost: shape({ ...costRates, tiers: costTiers }) });
-const providerConfig = shape({
-	name: isNonEmptyString,
-	baseUrl: isNonEmptyString,
-	apiKey: isNonEmptyString,
-	api: isNonEmptyString,
-	oauth: oneOf("radius"),
-	headers: recordOf(isString),
-	compat,
-	authHeader: isBoolean,
-	models: arrayOf(modelDefinition),
-	modelOverrides: recordOf(modelOverride),
-});
-/**
- * Mirrors pi's models.json schema (pi-coding-agent 0.84.1, core/model-config.js),
- * which rejects the whole file — every provider's overrides — on any error.
- * Must stay at least as strict as pi, or a rejected file silences notices.
- * `compat` (a union of three all-optional objects) is checked only on the key
- * they share; the literal sets (`oauth`, `input`) must track pi, or valid files
- * lose their pins.
- */
-const isValidModelsConfig = shape({ providers: recordOf(providerConfig) }, ["providers"]);
 
 /**
  * Read providers.bifrost.modelOverrides — the exact, typed key pi core
  * applies as its topmost user-config layer — from an agent dir's models.json.
- * Never rejects: a missing, unreadable, or unparseable file, or one pi would
- * reject as invalid, yields an empty map and leaves the notices unchanged.
+ * Parsed the way pi parses it (BOM, `//` comments, trailing commas) but not
+ * validated: pi applies no override at all from a file its schema rejects,
+ * and only pi can say whether it did (see {@link isModelsJsonRejected}).
+ * Never rejects: a missing, unreadable, or unparseable file yields an empty map.
  */
 export async function readOverrides(directory: string): Promise<Map<string, ModelOverride>> {
 	const overrides = new Map<string, ModelOverride>();
+	let document: unknown;
 	try {
-		const document: unknown = JSON.parse(stripJsonComments(await readFile(join(directory, "models.json"), "utf8")));
-		if (!isValidModelsConfig(document)) return overrides;
-		const { providers } = document as {
-			providers: Record<string, { modelOverrides?: Record<string, ModelOverride> }>;
-		};
-		for (const [id, value] of Object.entries(providers.bifrost?.modelOverrides ?? {})) {
-			const contextWindow = positiveInteger(value.contextWindow);
-			const maxTokens = positiveInteger(value.maxTokens);
-			if (contextWindow === undefined && maxTokens === undefined) continue;
-			const entry: ModelOverride = {};
-			if (contextWindow !== undefined) entry.contextWindow = contextWindow;
-			if (maxTokens !== undefined) entry.maxTokens = maxTokens;
-			overrides.set(id, entry);
-		}
+		const text = await readFile(join(directory, "models.json"), "utf8");
+		document = JSON.parse(stripJsonComments(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text));
 	} catch {
-		// Missing/unparseable models.json must not fail discovery (best-effort contract).
+		return overrides;
+	}
+	const providers = isRecord(document) ? document.providers : undefined;
+	const bifrost = isRecord(providers) ? providers.bifrost : undefined;
+	const entries = isRecord(bifrost) ? bifrost.modelOverrides : undefined;
+	if (!isRecord(entries)) return overrides;
+	for (const [id, value] of Object.entries(entries)) {
+		if (!isRecord(value)) continue;
+		const contextWindow = positiveInteger(value.contextWindow);
+		const maxTokens = positiveInteger(value.maxTokens);
+		if (contextWindow === undefined && maxTokens === undefined) continue;
+		const entry: ModelOverride = {};
+		if (contextWindow !== undefined) entry.contextWindow = contextWindow;
+		if (maxTokens !== undefined) entry.maxTokens = maxTokens;
+		overrides.set(id, entry);
 	}
 	return overrides;
 }
 
 /**
- * The agent config directory holding models.json (~/.pi/agent by default,
- * PI_CODING_AGENT_DIR override — mirrors pi's own getAgentDir()). Resolved
- * through a dynamic import because pi-coding-agent is an optional peer at
- * runtime: without it (SDK use outside pi), the documented default location
- * applies and readOverrides still finds a models.json there.
+ * Whether pi's model registry error (`ctx.modelRegistry.getError()`) reports
+ * that models.json failed to load, parse, or validate. pi then applies none of
+ * the file's overrides, so pins read by {@link readOverrides} are not in effect.
+ * The registry also reports unrelated errors (provider composition,
+ * availability refresh); every models.json failure names the file.
+ */
+export function isModelsJsonRejected(registryError: string | undefined): boolean {
+	return registryError?.includes("models.json") ?? false;
+}
+
+/**
+ * pi's getAgentDir() rules, for use without pi: PI_CODING_AGENT_DIR, with a
+ * leading `~` expanded the way pi does, or else ~/.pi/agent.
+ */
+export function agentDirFromEnvironment(env: NodeJS.ProcessEnv = process.env): string {
+	const configured = env.PI_CODING_AGENT_DIR;
+	if (!configured) return join(homedir(), ".pi", "agent");
+	if (configured === "~") return homedir();
+	if (configured.startsWith("~/") || (process.platform === "win32" && configured.startsWith("~\\"))) {
+		return join(homedir(), configured.slice(2));
+	}
+	return configured;
+}
+
+/**
+ * The agent config directory holding models.json. Resolved through pi's own
+ * getAgentDir() via a dynamic import because pi-coding-agent is an optional
+ * peer at runtime; without it (SDK use outside pi), the same rules apply
+ * through {@link agentDirFromEnvironment}.
  */
 export async function pickAgentDir(): Promise<string> {
 	try {
 		const { getAgentDir } = await import("@earendil-works/pi-coding-agent");
 		return getAgentDir();
 	} catch {
-		return join(homedir(), ".pi", "agent");
+		return agentDirFromEnvironment();
 	}
 }
 
@@ -591,19 +540,24 @@ export async function pickAgentDir(): Promise<string> {
  * Announce models left on {@link DEFAULT_CONTEXT_WINDOW} because neither
  * Bifrost nor the fallback catalog knew their limits. Announced once per id
  * per process so refresh loops stay quiet. Ids whose contextWindow is pinned
- * via models.json modelOverrides are excluded — the notice's own advice was
- * followed there. A maxTokens-only pin still runs on the default window.
+ * via models.json modelOverrides are withheld — the notice's own advice was
+ * followed there — until {@link dropRejectedOverrides} learns that pi did
+ * not apply the pins. A maxTokens-only pin still runs on the default window.
  */
 const announcedMissingContext = new Set<string>();
+const withheldMissingContext = new Set<string>();
 function announceMissingContext(
 	ids: readonly string[],
 	overrides: ReadonlyMap<string, ModelOverride> | undefined,
 	notify: DiscoveryNotifier | undefined,
 ): void {
 	if (!notify) return;
-	const unannounced = ids.filter(
-		(id) => !announcedMissingContext.has(id) && overrides?.get(id)?.contextWindow === undefined,
-	);
+	const unannounced: string[] = [];
+	for (const id of new Set(ids)) {
+		if (announcedMissingContext.has(id)) continue;
+		if (overrides?.get(id)?.contextWindow === undefined) unannounced.push(id);
+		else withheldMissingContext.add(id);
+	}
 	if (unannounced.length === 0) return;
 	for (const id of unannounced) announcedMissingContext.add(id);
 	const preview = `${unannounced.slice(0, 5).join(", ")}${unannounced.length > 5 ? ", ..." : ""}`;
@@ -613,6 +567,24 @@ function announceMissingContext(
 		`Bifrost reported no context window for ${unannounced.length} model(s): ${preview}. Assuming ${DEFAULT_CONTEXT_WINDOW} tokens; pin exact values with providers.bifrost.modelOverrides in models.json.`,
 		"warning",
 	);
+}
+
+/**
+ * Apply pi's verdict on models.json (`ctx.modelRegistry.getError()`) to pins
+ * read by {@link readOverrides}. When pi rejected the file it applied none of
+ * them, so they are dropped — later discovery stops honoring them — and the
+ * default-limits notices they withheld are announced now.
+ */
+export function dropRejectedOverrides(
+	overrides: Map<string, ModelOverride>,
+	registryError: string | undefined,
+	notify: DiscoveryNotifier,
+): void {
+	if (overrides.size === 0 || !isModelsJsonRejected(registryError)) return;
+	overrides.clear();
+	const withheld = [...withheldMissingContext];
+	withheldMissingContext.clear();
+	announceMissingContext(withheld, undefined, notify);
 }
 
 function pricePerMillion(value: string | number | undefined): number | undefined {
@@ -789,7 +761,7 @@ export async function fetchBifrostModels(
 	announceMissingContext(
 		chatModels
 			.filter((entry) => missingLimits(entry) && metadataFor(metadata, entry.id ?? "") === undefined)
-			.map((entry) => entry.id)
+			.map((entry) => nonEmpty(entry.id))
 			.filter((id): id is string => id !== undefined),
 		options.overrides,
 		options.notify,
@@ -856,10 +828,11 @@ export function createBifrostProvider(options: CreateBifrostProviderOptions = {}
 	const catalog = runtimeModels(options.models ?? [], ambientConfig?.url ?? UNRESOLVED_BASE_URL);
 	let pendingModels = catalog.length > 0 ? [...catalog] : undefined;
 
-	// createProvider() below captures this `catalog` array by reference, so
-	// updates must mutate it in place. Reassigning `catalog` to a new array
-	// here would silently break model refresh (the provider would keep
-	// pointing at the stale array).
+	// `catalog` is the single live model list: getModels() on the returned
+	// provider reads it directly, and createProvider() below keeps it by
+	// reference as its baseline. createProvider()'s own getModels() is a
+	// snapshot taken at creation, so it must stay overridden, and updates must
+	// mutate `catalog` in place rather than reassign it.
 	const replaceCatalog = (models: readonly BifrostRuntimeModel[]): void => {
 		catalog.splice(0, catalog.length, ...models);
 	};
@@ -984,7 +957,7 @@ export function createBifrostProvider(options: CreateBifrostProviderOptions = {}
 		api: bifrostCompletionsApi(),
 	});
 
-	return { ...base, refreshModels };
+	return { ...base, getModels: () => catalog, refreshModels };
 }
 
 /** Pi extension entry point. */
@@ -1027,26 +1000,23 @@ export default async function bifrostProvider(pi: ExtensionAPI): Promise<void> {
 		}
 		queuedNotices.push({ message, type });
 	};
+	// Pins from models.json are trusted until pi says otherwise: pi applies no
+	// override from a file it rejects, and only reports that through the model
+	// registry, which first reaches an extension with session_start.
+	const overrides = await readOverrides(await pickAgentDir());
 	pi.on("session_start", (_event, ctx) => {
 		ui = ctx.ui;
 		for (const notice of queuedNotices.splice(0)) ctx.ui.notify(notice.message, notice.type);
+		dropRejectedOverrides(overrides, ctx.modelRegistry.getError(), notify);
 	});
 
 	// Startup discovery is best-effort: a temporarily-down Bifrost must not
 	// prevent the extension from loading. If it fails here, the provider is
 	// still registered with `models: undefined`; refreshModels() (using
 	// /login-persisted models or a later successful fetch) retries recovery.
-	// Overrides are read regardless of startup config: a /login-only user
-	// (no BIFROST_URL/flag config) still has pinned ids and must not hear the
-	// "pin exact values" advice from the default-limit notices.
-	let overrides: ReadonlyMap<string, ModelOverride> | undefined;
-	try {
-		overrides = await readOverrides(await pickAgentDir());
-	} catch (error) {
-		const detail = error instanceof Error ? error.message : String(error);
-		notify(`failed to read models.json overrides, limit notices stay unfiltered: ${detail}`, "warning");
-	}
-
+	// Overrides (read above) apply regardless of startup config: a /login-only
+	// user (no BIFROST_URL/flag config) still has pinned ids and must not hear
+	// the "pin exact values" advice from the default-limit notices.
 	let models: BifrostProviderModel[] | undefined;
 	if (config) {
 		try {

@@ -16,6 +16,8 @@ Use `pi install -l npm:pi-bifrost-provider` instead to install it only for the c
 pi -e npm:pi-bifrost-provider
 ```
 
+The package targets the latest pi release, older versions should work. File an issue if your version breaks.
+
 The package runs with your user's permissions. Review its source before installing it, as you would any pi extension.
 
 ## Usage
@@ -115,7 +117,7 @@ Bifrost often returns only `id`, `object`, `owned_by`, and `created` — for Ope
 - Lookups strip the gateway prefix, so `CommandCode/claude-opus-5-5` matches `claude-opus-5-5`, and ignore `:free` tags and `-YYYYMMDD` suffixes.
 - The catalog is fetched at most once a day and cached under `~/.cache/pi-bifrost-provider/models-dev.json`. An unreachable catalog falls back to a stale cache and then to the defaults, and never fails discovery.
 - Models that end up on the defaults anyway are reported once per session through Pi's notification UI, with a pointer to `modelOverrides`.
-- Ids whose `contextWindow` is pinned via `providers.bifrost.modelOverrides` in `~/.pi/agent/models.json` — exactly the path the notice recommends — are not announced: their context window is already off the default. A `maxTokens`-only pin keeps the notice, and a `models.json` that Pi rejects as invalid silences nothing, since Pi then applies none of its overrides.
+- Ids whose `contextWindow` is pinned via `providers.bifrost.modelOverrides` in `~/.pi/agent/models.json` (or `$PI_CODING_AGENT_DIR/models.json`) — exactly the path the notice recommends — are not announced: their context window is already off the default. A `maxTokens`-only pin keeps the notice. If Pi rejects the `models.json` as invalid, it applies none of its overrides, so the provider drops the pins too and reports the withheld models once the session starts, when Pi's verdict on the file becomes available.
 
 To pin exact limits for one model, override them in `~/.pi/agent/models.json`; the provider is not involved in that path:
 
@@ -225,13 +227,15 @@ The first fixture run requires network access for `npx`; subsequent runs can reu
 
 This repository welcomes both AI-assisted and agent-generated contributions. All code changes will receive final review from at least one human.
 
-For any commit, pull request, or issue involving AI, disclose:
+For any pull request or issue involving AI, disclose:
 
 - Whether the work was AI-assisted or agent-generated.
 - The model used.
 - The agent harness or other AI tooling used, if applicable.
 
-You are encouraged to also including the initial prompt or full conversation history, but this is optional.
+Disclose it once where it is easy to find, such as the PR description, issue body, or a commit message.
+
+You are encouraged to also include the initial prompt or full conversation history, but this is optional.
 
 ## LICENSE
 

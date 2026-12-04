@@ -17,15 +17,15 @@ npm run fixture          # keep the integration fixture running for manual testi
 
 Always run `npm run check` and `npm test` before committing. Run `test:integration` when you touched anything on the request path (URL building, headers, streaming) — mock mode alone can miss real-gateway behavior. Both modes run the same `*.test.ts` files; backend-aware tests switch on `BIFROST_TEST_MODE`.
 
-## Required: AI disclosure on commits, PRs, and issues
+## Required: AI disclosure for AI-involved contributions
 
-This repo's contribution policy (README § "AI policy and usage disclosure") requires every AI-involved commit, pull request, and issue to disclose:
+This repo's contribution policy (README § "AI policy and usage disclosure") requires every AI-involved contribution — a pull request or an issue — to disclose:
 
 1. **Nature of involvement** — AI-assisted (human-driven with AI help) or agent-generated (agent did the work).
 2. **The model used** — e.g. `claude-fable-5`.
 3. **The agent harness / tooling** — e.g. Claude Code, Cursor, Copilot Workspace.
 
-Put the disclosure in the PR description (and issue body); for commits, a trailer line is enough. Example PR footer:
+Disclose it at least once, somewhere a reviewer finds it easily: the PR description, the issue body, or a commit message (a trailer line is enough). It does not have to be repeated everywhere: a PR whose description carries the disclosure needs no per-commit trailers, so don't report a commit without one as a policy violation. The PR description is the usual place; example footer:
 
 ```markdown
 ## AI disclosure
@@ -47,7 +47,8 @@ Including the initial prompt or conversation history is encouraged but optional.
 These are documented inline in `index.ts` — read the comment at the site before changing:
 
 - **`bifrostHeaders` uses `Authorization: null` as an active suppression sentinel** (keyless instances must not send pi's default Authorization header). Omission ≠ null. Raw `fetch` callers must filter nulls out.
-- **`replaceCatalog` must mutate the catalog array in place** (`splice`) — `createProvider` captures the array by reference; reassignment silently breaks model refresh.
+- **`catalog` is the provider's single live model list.** The returned provider overrides `getModels` to read it, because `createProvider`'s own `getModels` is a snapshot taken at creation (pi-ai 1.x) and would hide every model restored, discovered at `/login`, or refreshed later. `replaceCatalog` must still mutate the array in place (`splice`): `createProvider` also keeps it by reference as its baseline.
+- **models.json pins are honored only while pi accepts the file.** `readOverrides` parses but never validates — pi's schema changes between releases, and a copy of it drifts. pi's verdict reaches the extension through `ctx.modelRegistry.getError()` at `session_start`; `dropRejectedOverrides` then drops the pins and announces the notices they withheld. Don't reintroduce a local schema check.
 - **Startup model discovery is best-effort.** The extension entry point must never throw on a down Bifrost; it warns on stderr and registers the provider anyway so `/login`-persisted models and `refreshModels` can recover.
 - **`pricePerMillion` heuristically converts per-token prices** (values ≤ 0.01 are multiplied by 1e6). Changing the threshold silently corrupts pricing for real catalogs — don't touch without tests covering both units.
 - **URL normalization** (`normalizeBifrostUrl`) accepts instance URLs, `/openai` mounts, and existing `/v1` bases, and strips trailing endpoint paths. New URL behavior needs cases in the "normalizes Bifrost instance and API URLs" test.
