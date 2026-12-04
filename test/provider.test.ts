@@ -4,7 +4,9 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { createModels, type SimpleStreamOptions, type StreamOptions } from "@earendil-works/pi-ai/compat";
+import { getAgentDir, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import {
+	agentDirFromEnvironment,
 	BIFROST_SESSION_HEADER,
 	type BifrostConfig,
 	type BifrostProviderModel,
@@ -12,8 +14,10 @@ import {
 	buildMetadataIndex,
 	configFromEnvironment,
 	createBifrostProvider,
+	dropRejectedOverrides,
 	fetchBifrostModels,
 	flagFromArgv,
+	isModelsJsonRejected,
 	loadMetadataIndex,
 	metadataFor,
 	normalizeBifrostUrl,
@@ -653,50 +657,18 @@ test("readOverrides drops non-positive limits per entry, empty map on broken JSO
 
 const pinned = { bifrost: { modelOverrides: { "some/Id": { contextWindow: 131072 } } } };
 
-/** models.json documents pi 0.84.1 rejects as a whole, dropping the bifrost pins with them. */
-const rejectedModelsJson: Record<string, unknown> = {
-	"empty apiKey on another provider": { providers: { ...pinned, other: { apiKey: "" } } },
-	"null apiKey": { providers: { ...pinned, other: { apiKey: null } } },
-	"providers as an array": { providers: [pinned.bifrost] },
-	"missing providers": { modelOverrides: pinned.bifrost.modelOverrides },
-	"string contextWindow": { providers: { bifrost: { modelOverrides: { "some/Id": { contextWindow: "131072" } } } } },
-	"non-object override entry": {
-		providers: { bifrost: { modelOverrides: { ...pinned.bifrost.modelOverrides, "c/d": "x" } } },
-	},
-	"model without id": { providers: { ...pinned, other: { models: [{ name: "Nameless" }] } } },
-	"model cost missing a rate": {
-		providers: { ...pinned, other: { models: [{ id: "m", cost: { input: 1, output: 1, cacheRead: 1 } }] } },
-	},
-	"compat key shared by every variant with a bad type": {
-		providers: { ...pinned, other: { compat: { supportsLongCacheRetention: "yes" } } },
-	},
-	"non-string thinking level": {
-		providers: { bifrost: { modelOverrides: { "some/Id": { contextWindow: 131072, thinkingLevelMap: { high: 1 } } } } },
-	},
-};
-
-test("readOverrides ignores a models.json pi would reject", async () => {
-	const dir = await tempAgentDir();
-	for (const [name, document] of Object.entries(rejectedModelsJson)) {
-		await writeFile(join(dir, "models.json"), JSON.stringify(document));
-		assert.deepEqual(await readOverrides(dir), new Map(), name);
-	}
-});
-
-/** A models.json pi 0.84.1 accepts, exercising every validated field. */
+/** A models.json pi accepts, with other providers and keys beside the bifrost pins. */
 const busyModelsJson = {
-	extra: "top-level keys are allowed",
+	$schema: "https://pi.dev/models.schema.json",
 	providers: {
 		other: {
 			name: "Other",
 			baseUrl: "http://other/v1",
 			apiKey: "OTHER_KEY",
 			api: "openai-completions",
-			oauth: "radius",
 			headers: { "x-a": "b" },
 			compat: { supportsStore: false },
 			authHeader: true,
-			unknownProviderKey: 1,
 			models: [
 				{
 					id: "m",
@@ -722,10 +694,63 @@ const busyModelsJson = {
 	},
 };
 
-test("readOverrides keeps bifrost pins from a valid models.json with other providers and extra keys", async () => {
+test("readOverrides reads bifrost pins from a busy models.json and strips a BOM like pi", async () => {
 	const dir = await tempAgentDir();
+	const expected = new Map([["some/Id", { contextWindow: 131072, maxTokens: 32768 }]]);
 	await writeFile(join(dir, "models.json"), JSON.stringify(busyModelsJson));
-	assert.deepEqual(await readOverrides(dir), new Map([["some/Id", { contextWindow: 131072, maxTokens: 32768 }]]));
+	assert.deepEqual(await readOverrides(dir), expected);
+	await writeFile(join(dir, "models.json"), `\uFEFF${JSON.stringify(busyModelsJson)}`);
+	assert.deepEqual(await readOverrides(dir), expected);
+});
+
+/** models.json texts and whether pi accepts them; a rejected file has none of its overrides applied. */
+const piVerdicts: Array<{ name: string; text: string; accepted: boolean }> = [
+	{ name: "busy file", text: JSON.stringify(busyModelsJson), accepted: true },
+	{ name: "BOM prefix", text: `\uFEFF${JSON.stringify({ providers: pinned })}`, accepted: true },
+	{
+		name: "comments and trailing commas",
+		text: `{ // pins\n"providers": ${JSON.stringify(pinned)}, }`,
+		accepted: true,
+	},
+	{ name: "unparseable", text: "{ not json", accepted: false },
+	{
+		name: "missing providers",
+		text: JSON.stringify({ modelOverrides: pinned.bifrost.modelOverrides }),
+		accepted: false,
+	},
+	{
+		name: "one bad compat key on another provider",
+		text: JSON.stringify({ providers: { ...pinned, other: { compat: { supportsStore: "x" } } } }),
+		accepted: false,
+	},
+	{
+		name: "empty apiKey on another provider",
+		text: JSON.stringify({ providers: { ...pinned, other: { apiKey: "" } } }),
+		accepted: false,
+	},
+	{
+		name: "non-positive contextWindow in another entry",
+		text: JSON.stringify({
+			providers: { bifrost: { modelOverrides: { ...pinned.bifrost.modelOverrides, "c/d": { contextWindow: 0 } } } },
+		}),
+		accepted: false,
+	},
+];
+
+test("isModelsJsonRejected matches pi's own models.json verdict", async () => {
+	const dir = await tempAgentDir();
+	for (const { name, text, accepted } of piVerdicts) {
+		await writeFile(join(dir, "models.json"), text);
+		const runtime = await ModelRuntime.create({
+			modelsPath: join(dir, "models.json"),
+			authPath: join(dir, "auth.json"),
+			modelsStorePath: join(dir, "models-store.json"),
+			allowModelNetwork: false,
+		});
+		assert.equal(isModelsJsonRejected(runtime.getError()), !accepted, name);
+	}
+	assert.equal(isModelsJsonRejected(undefined), false);
+	assert.equal(isModelsJsonRejected('Provider "other": composition failed'), false);
 });
 
 test("readOverrides tolerates a missing models.json", async () => {
@@ -769,15 +794,52 @@ test("readOverrides yields an empty map when stripping comments cannot rescue th
 test("reports models left on defaults but skips ids with a pinned contextWindow", async () => {
 	const notices: Array<{ message: string; type?: string }> = [];
 	const notify = (message: string, type?: "info" | "warning" | "error") => notices.push({ message, type });
-	const options = { fetch: discoveryFetch([{ id: "CommandCode/claude-opus-5-5" }]), metadata: null, notify };
-	const overrides = new Map([["CommandCode/claude-opus-5-5", { contextWindow: 200_000, maxTokens: 100_000 }]]);
+	const options = { fetch: discoveryFetch([{ id: "pinned/context-window" }]), metadata: null, notify };
+	const overrides = new Map([["pinned/context-window", { contextWindow: 200_000, maxTokens: 100_000 }]]);
 
 	await fetchBifrostModels({ url: DISCOVERY_URL }, { ...options, overrides });
 	assert.equal(notices.length, 0);
 
 	await fetchBifrostModels({ url: DISCOVERY_URL }, options);
 	assert.equal(notices.length, 1);
-	assert.match(notices[0]?.message ?? "", /CommandCode\/claude-opus-5-5/u);
+	assert.match(notices[0]?.message ?? "", /pinned\/context-window/u);
+});
+
+test("a withheld notice is announced once pi rejects the models.json its pin came from", async () => {
+	const notices: string[] = [];
+	const notify = (message: string) => notices.push(message);
+	const overrides = new Map([["withheld/model", { contextWindow: 200_000 }]]);
+	const options = { fetch: discoveryFetch([{ id: "withheld/model" }]), metadata: null, notify, overrides };
+
+	await fetchBifrostModels({ url: DISCOVERY_URL }, options);
+	dropRejectedOverrides(overrides, undefined, notify);
+	dropRejectedOverrides(overrides, 'Provider "other": composition failed', notify);
+	assert.equal(notices.length, 0);
+	assert.equal(overrides.size, 1);
+
+	dropRejectedOverrides(overrides, "Invalid models.json schema:\n  - providers.other.apiKey: too short", notify);
+	assert.equal(overrides.size, 0);
+	assert.equal(notices.length, 1);
+	assert.match(notices[0] ?? "", /withheld\/model/u);
+
+	// Later discovery no longer honors the dropped pin, and still announces each id once.
+	await fetchBifrostModels({ url: DISCOVERY_URL }, options);
+	assert.equal(notices.length, 1);
+});
+
+test("announces each model once, by the trimmed id that pins match", async () => {
+	const notices: string[] = [];
+	await fetchBifrostModels(
+		{ url: DISCOVERY_URL },
+		{
+			fetch: discoveryFetch([{ id: "twice/model" }, { id: "twice/model" }, { id: " padded/model " }]),
+			metadata: null,
+			notify: (message) => notices.push(message),
+			overrides: new Map([["padded/model", { contextWindow: 1000 }]]),
+		},
+	);
+	assert.equal(notices.length, 1);
+	assert.match(notices[0] ?? "", /for 1 model\(s\): twice\/model\./u);
 });
 
 test("a maxTokens-only pin keeps the context-window notice", async () => {
@@ -803,6 +865,21 @@ test("pickAgentDir honors PI_CODING_AGENT_DIR and falls back to ~/.pi/agent", as
 		assert.equal(await pickAgentDir(), dir);
 		delete process.env.PI_CODING_AGENT_DIR;
 		assert.equal(await pickAgentDir(), join(homedir(), ".pi", "agent"));
+	} finally {
+		if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = saved;
+	}
+});
+
+test("agentDirFromEnvironment applies pi's getAgentDir rules", async () => {
+	const dir = await tempAgentDir();
+	const saved = process.env.PI_CODING_AGENT_DIR;
+	try {
+		for (const value of [undefined, "", dir, "~", "~/custom/agent"]) {
+			if (value === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = value;
+			assert.equal(agentDirFromEnvironment(), getAgentDir(), JSON.stringify(value));
+		}
 	} finally {
 		if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = saved;
