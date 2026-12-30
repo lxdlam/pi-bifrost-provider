@@ -3,7 +3,12 @@ import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createModels, type SimpleStreamOptions, type StreamOptions } from "@earendil-works/pi-ai/compat";
+import {
+	createModels,
+	getSupportedThinkingLevels,
+	type SimpleStreamOptions,
+	type StreamOptions,
+} from "@earendil-works/pi-ai/compat";
 import { getAgentDir, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import {
 	agentDirFromEnvironment,
@@ -49,6 +54,7 @@ function mockDiscoveryResponse(): Response {
 				name: "GPT-4 Mock",
 				context_length: 8_192,
 				max_output_tokens: 4_096,
+				reasoning: { supported: false },
 				supported_methods: ["chat.completions"],
 			},
 		],
@@ -246,7 +252,7 @@ test("maps discovery responses, forwards headers, and de-duplicates IDs", async 
 			apiKey: "api-secret",
 			virtualKey: "sk-bf-test",
 		},
-		{ fetch: mockFetch },
+		{ fetch: mockFetch, metadata: null },
 	);
 
 	assert.equal(requestedUrl, "https://bifrost.example/openai/v1/models");
@@ -583,6 +589,139 @@ test("fills discovery results from the fallback catalog", async () => {
 	const unfilled = await fetchBifrostModels({ url: DISCOVERY_URL }, { ...options, metadata: null });
 	assert.equal(unfilled[0]?.contextWindow, 128_000);
 	assert.equal(unfilled[0]?.maxTokens, 8_192);
+});
+
+test("discovers thinking levels even when Bifrost supplies both token limits", async () => {
+	const id = "ollama/glm-5.4";
+	const metadata = buildMetadataIndex({
+		"ollama-cloud": {
+			models: {
+				"glm-5.4": { reasoning: true, reasoning_options: [{ type: "effort", values: ["low", "high", "max"] }] },
+			},
+		},
+	});
+	const config = { url: DISCOVERY_URL };
+	const fetch = discoveryFetch([{ id, context_length: 1_048_576, max_output_tokens: 128_000 }]);
+	const discovered = await fetchBifrostModels(config, { fetch, metadata });
+	const models = createModels();
+	models.setProvider(createBifrostProvider({ config, models: discovered }));
+	const model = models.getModel("bifrost", id);
+	assert.ok(model);
+	assert.deepEqual(getSupportedThinkingLevels(model), ["low", "high", "max"]);
+	assert.equal(model.contextWindow, 1_048_576);
+	assert.equal(model.maxTokens, 128_000);
+
+	let body: { reasoning_effort?: string } | undefined;
+	const response = await models.completeSimple(
+		model,
+		{ messages: [{ role: "user", content: "test", timestamp: Date.now() }] },
+		{
+			reasoning: "max",
+			fetch: async (_input, init) => {
+				body = JSON.parse(String(init?.body));
+				return completionsSseResponse();
+			},
+		},
+	);
+	assert.equal(response.stopReason, "stop");
+	assert.equal(body?.reasoning_effort, "max");
+	const [unfilled] = await fetchBifrostModels(config, { fetch, metadata: null });
+	assert.equal(unfilled.reasoning, false);
+});
+
+test("keeps thinking controls specific to the provider and full model id", async () => {
+	const name = "deepseek-v4.1-flash:1214";
+	const metadata = buildMetadataIndex({
+		"ollama-cloud": {
+			models: {
+				[name]: {
+					reasoning: true,
+					reasoning_options: [{ type: "toggle" }, { type: "effort", values: ["low", "high", "max"] }],
+				},
+			},
+		},
+		other: {
+			models: {
+				[name]: { reasoning: true, reasoning_options: [{ type: "effort", values: ["none", "medium"] }] },
+			},
+		},
+	});
+	const ids = [`ollama/${name}`, `other/${name}`, "ollama/deepseek-v4.1-flash:1017", `unknown/${name}`];
+	const notices: string[] = [];
+	const models = await fetchBifrostModels(
+		{ url: DISCOVERY_URL },
+		{
+			fetch: discoveryFetch(ids.map((id) => ({ id }))),
+			metadata,
+			notify: (message) => notices.push(message),
+		},
+	);
+	const [tagged, other, differentTag, unknown] = createBifrostProvider({ models }).getModels();
+	assert.deepEqual(getSupportedThinkingLevels(tagged), ["off", "low", "high", "max"]);
+	assert.equal(tagged.thinkingLevelMap?.off, "none");
+	assert.deepEqual(getSupportedThinkingLevels(other), ["off", "medium"]);
+	assert.equal(other.thinkingLevelMap?.off, "none");
+	assert.equal(differentTag.reasoning, false);
+	assert.equal(unknown.reasoning, false);
+	assert.match(notices[0] ?? "", /for 4 model/u);
+});
+
+test("preserves Bifrost reasoning declarations and fills only missing efforts", () => {
+	const id = "gemini/gemini-4-neon";
+	const metadata = metadataFor(
+		buildMetadataIndex({
+			google: {
+				models: {
+					"gemini-4-neon": { reasoning: true, reasoning_options: [{ type: "effort", values: ["low", "xhigh"] }] },
+				},
+			},
+		}),
+		id,
+	);
+	const declared = toProviderModel({ id, reasoning: { mandatory: true, supported_efforts: ["medium"] } }, metadata);
+	assert.equal(declared?.thinkingLevelMap?.medium, "medium");
+	assert.equal(declared?.thinkingLevelMap?.xhigh, null);
+	assert.equal(declared?.thinkingLevelMap?.off, null);
+	const partial = toProviderModel({ id, supported_parameters: ["reasoning_effort"] }, metadata);
+	assert.equal(partial?.thinkingLevelMap?.xhigh, "xhigh");
+	const limited = toProviderModel({ id, supported_parameters: ["temperature", "tools"] }, metadata);
+	assert.equal(limited?.reasoning, false);
+	const mandatory = toProviderModel(
+		{ id, reasoning: { mandatory: true } },
+		{ thinkingLevelMap: { off: "none", high: "high" } },
+	);
+	assert.equal(mandatory?.thinkingLevelMap?.off, null);
+	assert.equal(mandatory?.thinkingLevelMap?.high, "high");
+	const optional = toProviderModel({ id, reasoning: { mandatory: false } }, metadata);
+	assert.equal(optional?.thinkingLevelMap?.off, "none");
+	const disabled = toProviderModel({ id, reasoning: { supported: false } }, metadata);
+	assert.equal(disabled?.reasoning, false);
+	assert.equal(disabled?.compat.supportsReasoningEffort, false);
+	assert.equal(disabled?.thinkingLevelMap, undefined);
+});
+
+test("distinguishes toggles, budgets and unusable catalog options", async () => {
+	const entries = {
+		toggle: { reasoning: true, reasoning_options: [{ type: "toggle" }] },
+		budget: { reasoning: true, reasoning_options: [{ type: "budget_tokens", min: 128 }] },
+		unknown: { reasoning: true, reasoning_options: [{ type: "effort", values: [null, "default"] }] },
+		broken: { reasoning: true, reasoning_options: [null, { type: "effort", values: "high" }] },
+		disabled: { reasoning: false, reasoning_options: [{ type: "toggle" }] },
+	};
+	const models = await fetchBifrostModels(
+		{ url: DISCOVERY_URL },
+		{
+			fetch: discoveryFetch(Object.keys(entries).map((name) => ({ id: `host/${name}` }))),
+			metadata: buildMetadataIndex({ host: { models: entries } }),
+		},
+	);
+	const [toggle, budget, ...unavailable] = createBifrostProvider({ models }).getModels();
+	assert.deepEqual(getSupportedThinkingLevels(toggle), ["off", "high"]);
+	assert.deepEqual(getSupportedThinkingLevels(budget), ["minimal", "low", "medium", "high"]);
+	for (const model of unavailable) {
+		assert.deepEqual(getSupportedThinkingLevels(model), ["off"], model.id);
+		assert.equal(model.compat?.supportsReasoningEffort, false, model.id);
+	}
 });
 
 test("reports models left on the default limits through the notice sink", async () => {

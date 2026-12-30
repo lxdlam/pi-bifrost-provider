@@ -21,7 +21,7 @@ export const SESSION_AFFINITY_HEADER = "x-session-id";
 const PLACEHOLDER_API_KEY = "pi-bifrost-keyless";
 const DEFAULT_CONTEXT_WINDOW = 128_000;
 const DEFAULT_MAX_TOKENS = 8_192;
-/** Fallback model catalog, used when Bifrost reports no context/output limits. */
+/** Fallback model catalog for missing token limits and reasoning controls. */
 const METADATA_URL = "https://models.dev/api.json";
 const METADATA_CACHE_TTL_MS = 24 * 60 * 60 * 1_000;
 const METADATA_TIMEOUT_MS = 10_000;
@@ -74,6 +74,7 @@ export interface BifrostModel {
 	supported_parameters?: string[];
 	supported_methods?: string[];
 	reasoning?: {
+		supported?: boolean;
 		mandatory?: boolean;
 		default_enabled?: boolean;
 		supported_efforts?: string[];
@@ -276,13 +277,14 @@ function positiveInteger(...values: unknown[]): number | undefined {
  * misread as per-token and inflated by 1,000,000x. There is no reliable way
  * to disambiguate from the number alone, so the threshold is a best guess.
  */
-/** Context and output limits for one model, in tokens. */
+/** Token limits and selectable thinking levels for one model. */
 export interface ModelMetadata {
 	contextWindow?: number;
 	maxTokens?: number;
+	thinkingLevelMap?: ThinkingLevelMap;
 }
 
-/** Lookup keyed by {@link normalizeModelKey}. */
+/** Limits use the bare {@link modelKey}; thinking controls use the full `provider/id`. */
 export type ModelMetadataIndex = Map<string, ModelMetadata>;
 
 /**
@@ -310,21 +312,34 @@ export function modelKey(id: string): string {
 	return segments[segments.length - 1] ?? "";
 }
 
-/** Resolve limits for a Bifrost model id, or `undefined` when unknown. */
+/** Resolve metadata for a Bifrost model id, or `undefined` when unknown. */
 export function metadataFor(index: ModelMetadataIndex | undefined, modelId: string): ModelMetadata | undefined {
 	if (!index) return undefined;
-	return index.get(modelKey(modelId));
+	const limits = index.get(modelKey(modelId));
+	// Unlike token limits, accepted efforts can differ across hosts and even between tags.
+	const id = modelId.trim().toLowerCase();
+	const alias = id.replace(/^ollama\//u, "ollama-cloud/").replace(/^gemini\//u, "google/");
+	const levels = index.get(id)?.thinkingLevelMap ?? index.get(alias)?.thinkingLevelMap;
+	return levels ? { ...limits, thinkingLevelMap: levels } : limits;
+}
+
+function catalogThinkingLevels(entry: Record<string, unknown>): ThinkingLevelMap | undefined {
+	if (entry.reasoning !== true || !Array.isArray(entry.reasoning_options)) return undefined;
+	const options = entry.reasoning_options.filter(isRecord);
+	const toggle = options.some((option) => option.type === "toggle");
+	const effort = options.find((option) => option.type === "effort");
+	if (effort) {
+		if (!Array.isArray(effort.values)) return undefined;
+		return effortMap(effort.values, toggle || effort.values.includes("none") ? "none" : null);
+	}
+	// Bifrost converts Pi's standard efforts to token budgets. A toggle alone has just one on state.
+	if (options.some((option) => option.type === "budget_tokens")) return { off: toggle ? "none" : null };
+	return toggle ? effortMap(["high"], "none") : undefined;
 }
 
 /**
- * Build a lookup from a models.dev `api.json` document, or from any object
- * shaped `{ provider: { models: { id: { limit: { context, output } } } } }`.
- * The first provider to define a model id wins: catalogs repeat the same
- * limits across gateways, and a stable choice beats a clever one.
- */
-/**
- * Build a lookup from a models.dev `api.json` document, or from any object
- * shaped `{ provider: { models: { id: { limit: { context, output } } } } }`.
+ * Build a lookup from a models.dev `api.json` document. Reasoning controls
+ * belong to a specific provider and model id; only limits are pooled.
  *
  * Catalogs list the same model once per gateway, and gateways report different
  * limits: a router that clips a window reports less than the model's own vendor
@@ -336,15 +351,19 @@ export function metadataFor(index: ModelMetadataIndex | undefined, modelId: stri
  * often than they are inflated).
  */
 export function buildMetadataIndex(catalog: unknown): ModelMetadataIndex {
+	const index: ModelMetadataIndex = new Map();
 	const candidates = new Map<string, ModelMetadata[]>();
-	if (!catalog || typeof catalog !== "object") return new Map();
-	for (const provider of Object.values(catalog as Record<string, unknown>)) {
-		const models = (provider as { models?: Record<string, unknown> } | undefined)?.models;
-		if (!models || typeof models !== "object") continue;
-		for (const [id, entry] of Object.entries(models)) {
-			const limit = (entry as { limit?: { context?: unknown; output?: unknown } } | undefined)?.limit;
-			const contextWindow = positiveInteger(limit?.context);
-			const maxTokens = positiveInteger(limit?.output);
+	if (!isRecord(catalog)) return index;
+	for (const [providerId, provider] of Object.entries(catalog)) {
+		if (!isRecord(provider) || !isRecord(provider.models)) continue;
+		for (const [id, entry] of Object.entries(provider.models)) {
+			if (!isRecord(entry)) continue;
+			const levels = catalogThinkingLevels(entry);
+			if (levels) index.set(`${providerId}/${id}`.toLowerCase(), { thinkingLevelMap: levels });
+
+			if (!isRecord(entry.limit)) continue;
+			const contextWindow = positiveInteger(entry.limit.context);
+			const maxTokens = positiveInteger(entry.limit.output);
 			if (contextWindow === undefined && maxTokens === undefined) continue;
 			const key = modelKey(id);
 			if (!key) continue;
@@ -354,7 +373,6 @@ export function buildMetadataIndex(catalog: unknown): ModelMetadataIndex {
 		}
 	}
 
-	const index: ModelMetadataIndex = new Map();
 	for (const [key, entries] of candidates) {
 		const contextWindow = majorityValue(entries.map((entry) => entry.contextWindow));
 		if (contextWindow === undefined) {
@@ -600,19 +618,29 @@ function isChatModel(model: BifrostModel): boolean {
 	return methods.some((method) => /chat|message|generate|completion/u.test(method));
 }
 
-function thinkingLevelMap(model: BifrostModel): ThinkingLevelMap | undefined {
-	const supported = model.reasoning?.supported_efforts?.map((effort) => effort.toLowerCase());
-	if (!supported?.length) return undefined;
-	const has = (level: string) => supported.includes(level);
-	return {
-		off: model.reasoning?.mandatory ? null : "off",
-		minimal: has("minimal") ? "minimal" : null,
-		low: has("low") ? "low" : null,
-		medium: has("medium") ? "medium" : null,
-		high: has("high") ? "high" : null,
-		xhigh: has("xhigh") ? "xhigh" : null,
-		max: has("max") ? "max" : null,
-	};
+function declaredReasoning(model: BifrostModel): boolean | undefined {
+	if (model.reasoning) return model.reasoning.supported !== false;
+	if (!model.supported_parameters?.length) return undefined;
+	return model.supported_parameters.some((parameter) => parameter.toLowerCase().includes("reasoning"));
+}
+
+function effortMap(efforts: readonly unknown[], off: string | null): ThinkingLevelMap | undefined {
+	const supported = efforts.filter((effort) => typeof effort === "string").map((effort) => effort.toLowerCase());
+	const levels = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+	if (!levels.some((level) => supported.includes(level))) return undefined;
+	const map: ThinkingLevelMap = { off };
+	for (const level of levels) map[level] = supported.includes(level) ? level : null;
+	return map;
+}
+
+function thinkingLevelMap(model: BifrostModel, fallback?: ThinkingLevelMap): ThinkingLevelMap | undefined {
+	const reasoning = model.reasoning;
+	if (reasoning?.supported_efforts?.length) {
+		return effortMap(reasoning.supported_efforts, reasoning.mandatory ? null : "off");
+	}
+	if (reasoning?.mandatory) return { ...fallback, off: null };
+	if (reasoning?.mandatory === false && fallback) return { ...fallback, off: "none" };
+	return fallback;
 }
 
 /** Context window as declared by Bifrost, if any field carries one. */
@@ -655,8 +683,7 @@ export function toProviderModel(model: BifrostModel, metadata?: ModelMetadata): 
 
 	const contextWindow = declaredContextWindow(model) ?? metadata?.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
 	const maxTokens = Math.min(contextWindow, declaredMaxTokens(model) ?? metadata?.maxTokens ?? DEFAULT_MAX_TOKENS);
-	const parameters = model.supported_parameters?.map((parameter) => parameter.toLowerCase()) ?? [];
-	const reasoning = model.reasoning !== undefined || parameters.some((parameter) => parameter.includes("reasoning"));
+	const reasoning = declaredReasoning(model) ?? metadata?.thinkingLevelMap !== undefined;
 	const inputModalities = model.architecture?.input_modalities?.map((modality) => modality.toLowerCase()) ?? [];
 	const inputPrice = pricePerMillion(model.pricing?.prompt) ?? 0;
 	const outputPrice = pricePerMillion(model.pricing?.completion) ?? 0;
@@ -665,7 +692,7 @@ export function toProviderModel(model: BifrostModel, metadata?: ModelMetadata): 
 		id,
 		name: nonEmpty(model.normalized_name) ?? nonEmpty(model.name) ?? id,
 		reasoning,
-		thinkingLevelMap: reasoning ? thinkingLevelMap(model) : undefined,
+		thinkingLevelMap: reasoning ? thinkingLevelMap(model, metadata?.thinkingLevelMap) : undefined,
 		input: inputModalities.some((modality) => modality.includes("image")) ? ["text", "image"] : ["text"],
 		cost: {
 			input: inputPrice,
@@ -709,7 +736,7 @@ function errorMessage(body: unknown): string | undefined {
  * `/models` endpoint. Throws on a non-OK response, an invalid response
  * shape, or an empty resulting catalog (deduplicated by id).
  *
- * Models whose limits Bifrost does not report are filled in from `metadata`
+ * Missing limits and reasoning efforts are filled in from `metadata`
  * (see {@link loadMetadataIndex}) unless `metadata: null` disables the lookup.
  */
 export async function fetchBifrostModels(
@@ -747,8 +774,10 @@ export async function fetchBifrostModels(
 	const chatModels = data.filter(isChatModel);
 	const missingLimits = (entry: BifrostModel): boolean =>
 		declaredContextWindow(entry) === undefined && declaredMaxTokens(entry) === undefined;
+	const missingEfforts = (entry: BifrostModel): boolean =>
+		declaredReasoning(entry) !== false && !entry.reasoning?.supported_efforts?.length;
 	let metadata: ModelMetadataIndex | undefined;
-	if (options.metadata !== null && chatModels.some(missingLimits)) {
+	if (options.metadata !== null && chatModels.some((entry) => missingLimits(entry) || missingEfforts(entry))) {
 		metadata = options.metadata ?? (await loadMetadataIndex({ signal: options.signal }));
 	}
 	const models = data
@@ -760,7 +789,7 @@ export async function fetchBifrostModels(
 	}
 	announceMissingContext(
 		chatModels
-			.filter((entry) => missingLimits(entry) && metadataFor(metadata, entry.id ?? "") === undefined)
+			.filter((entry) => missingLimits(entry) && !metadata?.has(modelKey(entry.id ?? "")))
 			.map((entry) => nonEmpty(entry.id))
 			.filter((id): id is string => id !== undefined),
 		options.overrides,
