@@ -1,0 +1,100 @@
+name: PR triage
+
+# Assigns every new outside pull request to the repository owner and approves
+# its held CI runs when the change is a substantive one that stays inside the
+# code, tests and docs. Everything else keeps waiting for a manual approval.
+#
+# This listens to `workflow_run` because fork pull requests get a read-only
+# token on `pull_request`, and GitHub blocks `pull_request_target` in public
+# repositories by default. A run held for approval is reported as `requested`
+# with the conclusion `action_required`.
+#
+# This job holds a write token: it must only read pull request metadata through
+# the API. Never check out or execute pull request code here.
+on:
+  workflow_run:
+    workflows: [CI, Integration]
+    types: [requested]
+
+permissions: {}
+
+jobs:
+  triage:
+    if: >
+      github.event.workflow_run.event == 'pull_request' &&
+      (github.event.workflow_run.name == 'CI' || github.event.workflow_run.conclusion == 'action_required')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      OWNER: ${{ github.repository_owner }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+      HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+    steps:
+      # `workflow_run.pull_requests` is empty for forks, so look the pull request up by its head.
+      - name: Find pull request
+        id: pr
+        shell: bash
+        run: |
+          number="$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f head="$HEAD_OWNER:$HEAD_BRANCH" |
+            jq -r --arg sha "$HEAD_SHA" --arg owner "$OWNER" \
+              'map(select(.head.sha == $sha and .user.login != $owner)) | .[0].number // empty')"
+          if [[ -z "$number" ]]; then
+            echo "::notice::No open outside pull request at $HEAD_SHA; nothing to do."
+          fi
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+
+      # Later pushes land here too: assign once, so unassigning by hand sticks.
+      - name: Assign owner
+        if: steps.pr.outputs.number != '' && github.event.workflow_run.name == 'CI'
+        shell: bash
+        env:
+          PR: ${{ steps.pr.outputs.number }}
+        run: |
+          assigned="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/events?per_page=100" |
+            jq -s --arg owner "$OWNER" 'add // [] | any(.event == "assigned" and .assignee.login == $owner)')"
+          if [[ "$assigned" == "false" ]]; then
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR/assignees" -f "assignees[]=$OWNER" --silent
+          fi
+
+      - name: Approve held run
+        if: steps.pr.outputs.number != '' && github.event.workflow_run.conclusion == 'action_required'
+        shell: bash
+        env:
+          PR: ${{ steps.pr.outputs.number }}
+        run: |
+          # Prints why the run must stay held, or nothing when it may be approved.
+          # - Only code, test files and docs: workflows, dependencies, scripts and
+          #   the test launcher decide what CI executes, so a human looks first.
+          # - index.ts or a test must change beyond whitespace and comments.
+          verdict='
+            def code: test("^(index\\.ts|test/.+\\.test\\.ts)$");
+            def allowed: code or test("^[^/]+\\.md$") or . == "LICENSE";
+            def side($sign):
+              [(.patch // "") | split("\n")[] | select(startswith($sign)) | .[1:] | gsub("\\s"; "")
+                | select(test("^(//|/\\*|\\*)") | not)] | join("");
+            add // []
+            | (map(.filename, .previous_filename // empty | select(allowed | not)) | unique) as $outside
+            | if length == 0 then "no changed files"
+              elif $outside != [] then "touches " + ($outside[:5] | map(@json) | join(", "))
+              elif any(.[]; (.filename | code) and side("+") != side("-")) then empty
+              else "no substantive change to index.ts or tests"
+              end'
+          reason="$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files?per_page=100" | jq -rs "$verdict")"
+
+          # The file list describes the current head; make sure that is still the commit this run will execute.
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .head.sha)" != "$HEAD_SHA" ]]; then
+            reason="superseded by a newer push"
+          fi
+
+          if [[ -n "$reason" ]]; then
+            echo "Run $RUN_ID for #$PR stays held: $reason" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/approve" --silent
+          echo "Approved run $RUN_ID for #$PR." >> "$GITHUB_STEP_SUMMARY"
